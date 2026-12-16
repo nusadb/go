@@ -3,7 +3,7 @@ module github.com/nusadb/go/gorm
 go 1.24
 
 require (
-	github.com/nusadb/go v0.1.0
+	github.com/nusadb/go v0.2.0
 	gorm.io/gorm v1.30.0
 )
 
