@@ -23,6 +23,13 @@ type Product struct {
 }
 
 func serverBinary(t *testing.T) string {
+	// Naming the binary asks for these tests to run, so a wrong path fails instead of skipping.
+	if bin := os.Getenv("NUSADB_SERVER_BIN"); bin != "" {
+		if _, err := os.Stat(bin); err != nil {
+			t.Fatalf("NUSADB_SERVER_BIN: %v", err)
+		}
+		return bin
+	}
 	var bases []string
 	if env := os.Getenv("CARGO_TARGET_DIR"); env != "" {
 		bases = append(bases, env)
