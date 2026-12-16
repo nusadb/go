@@ -1,6 +1,6 @@
 package nusadb
 
-// Low-level Nusa Wire Protocol codec (docs/wire-protocol.md, PROTOCOL_VERSION 1.1).
+// Low-level Nusa Wire Protocol codec (docs/wire-protocol.md, PROTOCOL_VERSION 1.4).
 //
 // A frame is [type:u8][len:u32][payload]; len is the total size including the
 // 5-byte header. Big-endian throughout. Strings are length-prefixed UTF-8
@@ -16,9 +16,10 @@ import (
 const (
 	protocolMagic = 0x4E555341 // "NUSA"
 	protocolMajor = 1
-	// Request minor 1 to receive the typed RowDescription (per-column type tags). A 1.0 server
-	// ignores it and answers with the classic untyped form, which the driver still handles.
-	protocolMinor  = 1
+	// Request minor 4 to receive column types and metadata, and the types of a statement's
+	// parameters. An older server answers at its own minor, in the older forms, which the driver
+	// still handles.
+	protocolMinor  = 4
 	headerLen      = 5
 	maxFrameLen    = 256 * 1024 * 1024
 	scramMechanism = "SCRAM-SHA-256"
@@ -31,6 +32,7 @@ const (
 	tParse        = 'P'
 	tBind         = 'B'
 	tDescribe     = 'D'
+	tClose        = 'C'
 	tExecute      = 'E'
 	tSync         = 'Y'
 	tSaslInitial  = 'p'
@@ -51,6 +53,7 @@ const (
 	bError               = 'E'
 	bRowDescription      = 'T'
 	bRowDescriptionTyped = 'y' // protocol 1.1 (typed columns)
+	bRowDescriptionMeta  = 'm' // protocol 1.4 (typed columns with metadata)
 	bDataRow             = 'D'
 	bParseComplete       = '1'
 	bBindComplete        = '2'
@@ -62,6 +65,7 @@ const (
 	bCopyOut             = 'H'
 	bCopyData            = 'd'
 	bCopyDone            = 'c'
+	bNotice              = 'N' // protocol 1.3
 	bNotification        = 'A' // async LISTEN/NOTIFY: [pid:u32][channel:str][payload:str]
 )
 
@@ -73,17 +77,40 @@ const (
 	authSASLFinal    = 12
 )
 
+// Type tags the driver sends or tells apart (docs/wire-protocol.md §9.2).
+const (
+	tagUnknown     = 0x00
+	tagBool        = 0x01
+	tagInt         = 0x02
+	tagFloat       = 0x03
+	tagText        = 0x05
+	tagBytes       = 0x06
+	tagDate        = 0x07
+	tagTime        = 0x08
+	tagTimeTZ      = 0x09
+	tagTimestamp   = 0x0A
+	tagTimestampTZ = 0x0B
+	tagJSON        = 0x0E
+	// tagArrayOf is the bit set, over the element's tag, for an array whose element type is known.
+	tagArrayOf = 0x80
+)
+
 // typeTags maps a RowDescriptionTyped type tag (protocol 1.1, wire-protocol.md §9.2) to a canonical
 // type name. An unknown/0x00 tag is UNKNOWN (treated as text).
 var typeTags = map[byte]string{
 	0x00: "UNKNOWN", 0x01: "BOOL", 0x02: "INT", 0x03: "FLOAT", 0x04: "NUMERIC",
 	0x05: "TEXT", 0x06: "BYTES", 0x07: "DATE", 0x08: "TIME", 0x09: "TIMETZ",
 	0x0A: "TIMESTAMP", 0x0B: "TIMESTAMPTZ", 0x0C: "INTERVAL", 0x0D: "UUID",
-	0x0E: "JSON", 0x0F: "ARRAY", 0x10: "VECTOR",
+	0x0E: "JSON", 0x0F: "ARRAY", 0x10: "VECTOR", 0x11: "MACADDR", 0x12: "INET",
+	0x13: "CIDR", 0x14: "BIT", 0x15: "VARBIT", 0x16: "RANGE", 0x17: "MACADDR8",
+	0x18: "GEOMETRY", 0x19: "TSVECTOR", 0x1A: "TSQUERY", 0x1B: "XML",
 }
 
 // typeName returns the canonical type name for a type tag (UNKNOWN if unrecognised).
 func typeName(tag byte) string {
+	if tag&tagArrayOf != 0 {
+		return "ARRAY"
+	}
 	if name, ok := typeTags[tag]; ok {
 		return name
 	}
@@ -264,11 +291,14 @@ func encQuery(sql string) []byte {
 	return w.frame(tQuery)
 }
 
-func encParse(name, sql string) []byte {
+// encParse declares paramTypes, one type tag per parameter in order; an empty list, or tagUnknown,
+// leaves the type to the server.
+func encParse(name, sql string, paramTypes []byte) []byte {
 	var w writer
 	w.str(name)
 	w.str(sql)
-	w.u16(0)
+	w.u16(uint16(len(paramTypes)))
+	w.raw(paramTypes)
 	return w.frame(tParse)
 }
 
@@ -286,6 +316,20 @@ func encDescribePortal(name string) []byte {
 	w.u8('P')
 	w.str(name)
 	return w.frame(tDescribe)
+}
+
+func encDescribeStatement(name string) []byte {
+	var w writer
+	w.u8('S')
+	w.str(name)
+	return w.frame(tDescribe)
+}
+
+func encCloseStatement(name string) []byte {
+	var w writer
+	w.u8('S')
+	w.str(name)
+	return w.frame(tClose)
 }
 
 func encExecute(portal string, maxRows uint32) []byte {

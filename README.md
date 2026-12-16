@@ -1,10 +1,12 @@
 # nusadb-go — Go `database/sql` driver for NusaDB
 
 A pure-Go, dependency-free driver that speaks the
-[Nusa Wire Protocol](../../docs/wire-protocol.md) (`PROTOCOL_VERSION 1.1`) directly
-over TCP. No cgo, no third-party modules (SCRAM-SHA-256 uses the Go 1.24 stdlib
-`crypto/pbkdf2`). `sql.ColumnType.DatabaseTypeName()` reports each column's NusaDB
-type name (protocol 1.1).
+[Nusa Wire Protocol](https://github.com/nusadb/nusadb/blob/master/docs/wire-protocol.md)
+(`PROTOCOL_VERSION 1.4`) directly over TCP. No cgo, no third-party modules (SCRAM-SHA-256
+uses the Go 1.24 stdlib `crypto/pbkdf2`). `sql.ColumnType` reports each column's NusaDB type
+name, whether it takes NULL, the length of a `VARCHAR(n)` and the precision of a `NUMERIC(p, s)`.
+
+For GORM, see the dialector in [`gorm/`](gorm/).
 
 ## Install
 
@@ -37,7 +39,7 @@ err = db.QueryRow("SELECT name FROM t WHERE id = $1", 1).Scan(&name)
 
 ### Value types
 
-Each cell decodes to a typed `database/sql/driver.Value` by the column's protocol 1.1 type
+Each cell decodes to a typed `database/sql/driver.Value` by the column's type
 tag: `BOOL` → `bool`, `INT` → `int64`, `FLOAT` → `float64`, `DATE`/`TIMESTAMP`/`TIMESTAMPTZ` →
 `time.Time`, `BYTEA` → `[]byte`. `NUMERIC`, `UUID`, `TIME`, `INTERVAL`, `JSON`, `ARRAY`, and
 `TEXT` have no distinct `driver.Value` and come back as `string`. `Scan` still converts to your
@@ -51,13 +53,30 @@ the scan.
 nusadb://user:password@host:port/database
 ```
 
-Defaults: host `127.0.0.1`, port `5678`, user `nusadb`, database `nusadb`.
+Defaults: host `127.0.0.1`, port `5678`, user and password `nusa-root`, database `nusadb`. A DSN that
+names another user without a password connects without one. Creating schemas and databases takes a
+superuser, such as `nusadb-root`.
 
 ### Parameters
 
 Placeholders are positional **`$1`, `$2`, …**. Pass the values to `Exec`/`Query`;
-`nil` is SQL `NULL`. Values are sent in the wire text format. `time.Time` is
-formatted as `2006-01-02 15:04:05.999999`.
+`nil` is SQL `NULL`. Each value is sent with its type, so the string `"007"` stays text.
+
+- `time.Time` follows the parameter's type. A `TIMESTAMPTZ` gets the instant. `TIMESTAMP`, `DATE` and
+  `TIME` have no zone and get the date and clock time the value shows in its own location.
+- `[]byte` is binary for a `BYTEA` parameter, and text for any other type, so a `json.RawMessage`
+  goes into a `JSON` column as it is.
+
+To know the parameter's type, a statement run with a `time.Time` or a `[]byte` takes one more round
+trip. Prepare it to pay that once.
+
+The server does not bind a placeholder in `LIMIT` and `OFFSET`, in the `DO UPDATE` of an
+`ON CONFLICT`, or in `INSERT ... SELECT`.
+
+### Several statements
+
+A query without arguments may hold several statements, separated by `;`. `rows.NextResultSet()` moves
+to the result of the next one that returns rows.
 
 ### Authentication
 
@@ -96,20 +115,34 @@ exported, err := nusadb.CopyTo(sc, "COPY t TO STDOUT", &buf)
 ```
 
 A `COPY` the server refuses (bad SQL, an RLS-protected table) returns an error; the connection stays usable.
+So does `COPY ... FROM STDIN` or `TO STDOUT` run through `Exec` or `Query`.
 
 ### Context cancellation
 
-`QueryContext`/`ExecContext` honour context cancellation: if the context is
-cancelled while a statement runs, the driver opens a side connection and sends a
-`CancelRequest`, so the server aborts the statement (`docs/wire-protocol.md` §13).
+The context bounds connecting, preparing and running a statement. If it ends while a statement
+runs, the driver opens a side connection (over TLS when the first one is) and sends a
+`CancelRequest`, so the server aborts the statement and the connection stays usable. The error
+matches `context.Canceled` or `context.DeadlineExceeded` with `errors.Is`, and the server's
+`*nusadb.Error` with `errors.As`. A server that does not answer within 10 seconds loses the connection.
+
+### Connection pool
+
+A connection that sat idle is checked before it is used again, so a server restart does not fail the
+next statement. A connection left inside a transaction opened with a plain `BEGIN` is closed rather
+than pooled.
 
 ## Transactions
 
 Statements autocommit unless wrapped in an explicit transaction. `db.Begin()` (and
 `db.BeginTx`) send `BEGIN`, and the returned `*sql.Tx` commits or rolls back with
-`COMMIT`/`ROLLBACK`. Isolation-level and read-only options passed to `BeginTx` are not
-yet honoured (the server uses its default). `LastInsertId` is unsupported; use
-`RETURNING` or a sequence.
+`COMMIT`/`ROLLBACK`. `BeginTx` takes the isolation levels read uncommitted, read committed, repeatable
+read and serializable, and the read-only option; another level is an error.
+
+After a statement fails, the server rolls the transaction back even when asked to commit. `Commit`
+then returns a `*nusadb.Error` with code `25P02`. The server does not wait for a row another
+transaction changed: it answers `40001`, and the transaction has to be run again.
+
+`LastInsertId` is unsupported; use `RETURNING`.
 
 ```go
 tx, _ := db.Begin()
@@ -168,6 +201,14 @@ db, _ := sql.Open("nusadb", "nusadb://user@host:5678/nusadb?tls=mycfg")
 
 `tls` is absent (plaintext) by default.
 
+## Test
+
+```bash
+NUSADB_SERVER_BIN=/path/to/nusadb-server go test ./...
+```
+
+The tests start the server themselves. They are skipped when `NUSADB_SERVER_BIN` is not set and no
+server is found in a cargo build directory.
 
 ## License
 

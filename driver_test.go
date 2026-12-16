@@ -24,6 +24,9 @@ type testServer struct {
 	port int
 	cmd  *exec.Cmd
 	dir  string
+	// log is what the server wrote, to be read once exited is closed.
+	log    *bytes.Buffer
+	exited chan struct{}
 }
 
 func repoRoot(t *testing.T) string {
@@ -36,6 +39,13 @@ func repoRoot(t *testing.T) string {
 }
 
 func serverBinary(t *testing.T) string {
+	// Naming the binary asks for these tests to run, so a wrong path fails instead of skipping.
+	if bin := os.Getenv("NUSADB_SERVER_BIN"); bin != "" {
+		if _, err := os.Stat(bin); err != nil {
+			t.Fatalf("NUSADB_SERVER_BIN: %v", err)
+		}
+		return bin
+	}
 	var bases []string
 	if env := os.Getenv("CARGO_TARGET_DIR"); env != "" {
 		bases = append(bases, env)
@@ -69,39 +79,57 @@ func freePort(t *testing.T) int {
 }
 
 func startServer(t *testing.T, extra ...string) *testServer {
+	// The port is free when it is picked, but another process may take it before the server does.
+	for attempt := 1; ; attempt++ {
+		ts := launchServer(t, freePort(t), t.TempDir(), extra...)
+		if ts.ready() {
+			return ts
+		}
+		ts.stop()
+		if attempt == 3 {
+			t.Fatalf("server on port %d did not become ready: %s", ts.port, ts.log)
+		}
+	}
+}
+
+func launchServer(t *testing.T, port int, dir string, extra ...string) *testServer {
 	bin := serverBinary(t)
-	port := freePort(t)
-	dir := t.TempDir()
 	args := append([]string{
 		"--listen", fmt.Sprintf("127.0.0.1:%d", port),
 		"--data-dir", dir,
 	}, extra...)
 	cmd := exec.Command(bin, args...)
 	cmd.Env = append(os.Environ(), "RUST_LOG=error")
+	ts := &testServer{port: port, cmd: cmd, dir: dir, log: &bytes.Buffer{}, exited: make(chan struct{})}
+	cmd.Stdout, cmd.Stderr = ts.log, ts.log
 	if err := cmd.Start(); err != nil {
 		t.Fatalf("start server: %v", err)
 	}
-	ts := &testServer{port: port, cmd: cmd, dir: dir}
-	ts.waitReady(t)
+	go func() { defer close(ts.exited); _ = cmd.Wait() }()
 	return ts
 }
 
-func (ts *testServer) waitReady(t *testing.T) {
+// ready waits for the server to accept connections; false when it exits or never does.
+func (ts *testServer) ready() bool {
 	deadline := time.Now().Add(15 * time.Second)
 	for time.Now().Before(deadline) {
 		c, err := net.DialTimeout("tcp", fmt.Sprintf("127.0.0.1:%d", ts.port), 500*time.Millisecond)
 		if err == nil {
 			c.Close()
-			return
+			return true
 		}
-		time.Sleep(100 * time.Millisecond)
+		select {
+		case <-ts.exited:
+			return false
+		case <-time.After(50 * time.Millisecond):
+		}
 	}
-	t.Fatalf("server on port %d did not become ready", ts.port)
+	return false
 }
 
 func (ts *testServer) stop() {
 	_ = ts.cmd.Process.Kill()
-	_, _ = ts.cmd.Process.Wait()
+	<-ts.exited
 }
 
 func (ts *testServer) dsn(user, password string) string {

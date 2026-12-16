@@ -15,8 +15,9 @@
 //
 // Transactions: statements autocommit unless wrapped in an explicit transaction.
 // db.Begin / db.BeginTx send BEGIN, and the returned Tx commits or rolls back with
-// COMMIT/ROLLBACK over the same connection. Isolation-level and read-only options
-// passed to BeginTx are not yet honoured; the server uses its default.
+// COMMIT/ROLLBACK over the same connection. BeginTx honours the isolation level and
+// the read-only option. Commit of a transaction that a failed statement has already
+// aborted returns an error, since the server rolls it back.
 package nusadb
 
 import (
@@ -34,7 +35,6 @@ import (
 	"strconv"
 	"strings"
 	"sync"
-	"sync/atomic"
 	"time"
 )
 
@@ -156,6 +156,12 @@ func lookupTLSConfig(name string) (*tls.Config, bool) {
 	return cfg, ok
 }
 
+// What a DSN that names no user connects as.
+const (
+	defaultUser     = "nusa-root"
+	defaultPassword = "nusa-root"
+)
+
 // ParseDSN parses a "nusadb://user:password@host:port/database" URL.
 func ParseDSN(dsn string) (*Config, error) {
 	u, err := url.Parse(dsn)
@@ -165,7 +171,7 @@ func ParseDSN(dsn string) (*Config, error) {
 	if u.Scheme != "nusadb" {
 		return nil, fmt.Errorf("nusadb: DSN scheme must be nusadb://, got %q", u.Scheme)
 	}
-	cfg := &Config{Host: "127.0.0.1", Port: 5678, User: "nusa-root", Password: "nusa-root", Database: "nusadb"}
+	cfg := &Config{Host: "127.0.0.1", Port: 5678, User: defaultUser, Database: "nusadb"}
 	if h := u.Hostname(); h != "" {
 		cfg.Host = h
 	}
@@ -176,13 +182,15 @@ func ParseDSN(dsn string) (*Config, error) {
 		}
 		cfg.Port = port
 	}
-	if u.User != nil {
-		if name := u.User.Username(); name != "" {
-			cfg.User = name
-		}
-		if pw, ok := u.User.Password(); ok {
-			cfg.Password = pw
-		}
+	if name := u.User.Username(); name != "" {
+		cfg.User = name
+	}
+	if pw, ok := u.User.Password(); ok {
+		cfg.Password = pw
+	} else if cfg.User == defaultUser {
+		// Only the default user has a default password: for anyone else, a missing password is
+		// reported as missing instead of failing as a wrong one.
+		cfg.Password = defaultPassword
 	}
 	if db := u.Path; len(db) > 1 {
 		cfg.Database = db[1:]
@@ -239,11 +247,35 @@ type connector struct {
 
 func (c *connector) Driver() driver.Driver { return c.driver }
 
-// Connect opens and authenticates a connection.
+// Connect opens and authenticates a connection. The whole exchange (dial, TLS, authentication)
+// honours ctx, so a server that accepts the connection and never answers does not block past it.
 func (c *connector) Connect(ctx context.Context) (driver.Conn, error) {
+	netConn, err := c.cfg.dial(ctx)
+	if err != nil {
+		return nil, err
+	}
+	co := &conn{cfg: c.cfg, netConn: netConn, r: bufio.NewReader(netConn), txStatus: txIdle, lastUsed: time.Now()}
+	stop := context.AfterFunc(ctx, func() { _ = netConn.SetDeadline(time.Unix(1, 0)) })
+	err = co.handshake()
+	if !stop() && err == nil {
+		// ctx ended while the handshake was completing: the past deadline is on the socket, or
+		// about to be, so the connection cannot be used.
+		err = ctx.Err()
+	}
+	if err != nil {
+		_ = netConn.Close()
+		if ctxErr := ctx.Err(); ctxErr != nil {
+			return nil, &contextError{ctx: ctxErr, cause: err}
+		}
+		return nil, err
+	}
+	return co, nil
+}
+
+// dial opens the transport: TCP, then TLS when the DSN asks for it.
+func (cfg *Config) dial(ctx context.Context) (net.Conn, error) {
 	var d net.Dialer
-	address := net.JoinHostPort(c.cfg.Host, strconv.Itoa(c.cfg.Port))
-	netConn, err := d.DialContext(ctx, "tcp", address)
+	netConn, err := d.DialContext(ctx, "tcp", net.JoinHostPort(cfg.Host, strconv.Itoa(cfg.Port)))
 	if err != nil {
 		return nil, err
 	}
@@ -255,20 +287,15 @@ func (c *connector) Connect(ctx context.Context) (driver.Conn, error) {
 	// Implicit TLS: a server started with --tls-cert/--tls-key expects the TLS handshake before any
 	// protocol frame, so wrap the socket and complete the handshake up front (NoDelay is already set
 	// on the underlying TCP socket above).
-	if c.cfg.TLSConfig != nil {
-		tlsConn := tls.Client(netConn, c.cfg.TLSConfig)
+	if cfg.TLSConfig != nil {
+		tlsConn := tls.Client(netConn, cfg.TLSConfig)
 		if err := tlsConn.HandshakeContext(ctx); err != nil {
 			_ = netConn.Close()
 			return nil, fmt.Errorf("nusadb: TLS handshake failed: %w", err)
 		}
-		netConn = tlsConn
+		return tlsConn, nil
 	}
-	co := &conn{cfg: c.cfg, netConn: netConn, r: bufio.NewReader(netConn)}
-	if err := co.handshake(); err != nil {
-		_ = netConn.Close()
-		return nil, err
-	}
-	return co, nil
+	return netConn, nil
 }
 
 // conn is one authenticated connection.
@@ -281,6 +308,11 @@ type conn struct {
 	hasKey   bool
 	nextName uint64
 	badConn  bool
+	// txStatus is the transaction status of the last ReadyForQuery (docs/wire-protocol.md §8.1).
+	txStatus byte
+	// lastUsed is when the connection last heard from the server: one idle for a while is checked
+	// before it is used again.
+	lastUsed time.Time
 	// Async LISTEN/NOTIFY messages received while reading other responses; drained by Notifications.
 	notifications []Notification
 }
@@ -316,22 +348,6 @@ type Notification struct {
 	Channel string
 	// Payload is the payload (empty string when NOTIFY carried none).
 	Payload string
-}
-
-func (c *conn) send(frame []byte) error {
-	if _, err := c.netConn.Write(frame); err != nil {
-		c.badConn = true
-		return err
-	}
-	return nil
-}
-
-func (c *conn) read() (message, error) {
-	msg, err := readMessage(c.r)
-	if err != nil {
-		c.badConn = true
-	}
-	return msg, err
 }
 
 func (c *conn) handshake() error {
@@ -396,7 +412,7 @@ func (c *conn) scram(offer *reader) error {
 		return errors.New("nusadb: server requires a password but none was given")
 	}
 
-	bare, first, err := scramClientFirst(c.cfg.User)
+	nonce, bare, first, err := scramClientFirst(c.cfg.User)
 	if err != nil {
 		return err
 	}
@@ -420,7 +436,7 @@ func (c *conn) scram(offer *reader) error {
 	}
 	serverFirst := string(rd.rest())
 
-	final, expected, err := scramClientFinal(c.cfg.Password, bare, serverFirst)
+	final, expected, err := scramClientFinal(c.cfg.Password, nonce, bare, serverFirst)
 	if err != nil {
 		return err
 	}
@@ -446,85 +462,6 @@ func (c *conn) scram(offer *reader) error {
 		return errors.New("nusadb: server signature did not verify")
 	}
 	return nil
-}
-
-// resultSet is a collected statement result.
-type resultSet struct {
-	columns []string
-	// columnTypes holds each column's canonical type name (protocol 1.1, R42-B.03), parallel to
-	// columns; an entry is "" when the server answered with the untyped (1.0) row description.
-	columnTypes []string
-	rows        [][][]byte
-	tag         string
-}
-
-func (c *conn) readUntilReady() (*resultSet, error) {
-	rs := &resultSet{}
-	var serverErr error
-	for {
-		msg, err := c.read()
-		if err != nil {
-			return nil, err
-		}
-		switch msg.typ {
-		case bRowDescription:
-			rd := msg.reader()
-			n, err := rd.u16()
-			if err != nil {
-				return nil, err
-			}
-			rs.columns = make([]string, n)
-			rs.columnTypes = make([]string, n)
-			for i := range rs.columns {
-				if rs.columns[i], err = rd.str(); err != nil {
-					return nil, err
-				}
-			}
-		case bRowDescriptionTyped:
-			// Protocol 1.1: each column is a name plus a 1-byte type tag (§9.2).
-			rd := msg.reader()
-			n, err := rd.u16()
-			if err != nil {
-				return nil, err
-			}
-			rs.columns = make([]string, n)
-			rs.columnTypes = make([]string, n)
-			for i := range rs.columns {
-				if rs.columns[i], err = rd.str(); err != nil {
-					return nil, err
-				}
-				tag, err := rd.u8()
-				if err != nil {
-					return nil, err
-				}
-				rs.columnTypes[i] = typeName(tag)
-			}
-		case bDataRow:
-			fields, err := msg.reader().decodeFields()
-			if err != nil {
-				return nil, err
-			}
-			rs.rows = append(rs.rows, fields)
-		case bCommandComplete:
-			if rs.tag, err = msg.reader().str(); err != nil {
-				return nil, err
-			}
-		case bNotification:
-			// A pending LISTEN/NOTIFY message can lead the next query's response; buffer it.
-			note, nerr := decodeNotification(msg)
-			if nerr != nil {
-				return nil, nerr
-			}
-			c.notifications = append(c.notifications, note)
-		case bError:
-			serverErr = readError(msg)
-		case bReady:
-			if serverErr != nil {
-				return nil, serverErr
-			}
-			return rs, nil
-		}
-	}
 }
 
 // quoteIdentifier quotes an identifier (a LISTEN/NOTIFY channel) so an arbitrary name is emitted
@@ -592,39 +529,55 @@ func (c *conn) Notifications() []Notification {
 }
 
 // Poll waits up to timeout for the next notification (a buffered one is returned immediately; nil on
-// timeout). A timeout of 0 blocks until one arrives. Only meaningful after Listen.
+// timeout). A timeout of 0 blocks until one arrives. Only meaningful after Listen. A timeout leaves
+// the connection usable.
 func (c *conn) Poll(timeout time.Duration) (*Notification, error) {
 	if len(c.notifications) > 0 {
 		note := c.notifications[0]
 		c.notifications = c.notifications[1:]
 		return &note, nil
 	}
-	if timeout > 0 {
-		if err := c.netConn.SetReadDeadline(time.Now().Add(timeout)); err != nil {
+	if c.badConn {
+		return nil, driver.ErrBadConn
+	}
+	deadline := time.Now().Add(timeout)
+	for {
+		if timeout > 0 {
+			// The deadline covers only the wait for a message to start. Peek consumes nothing, so
+			// running out of time never leaves a message half read.
+			if err := c.netConn.SetReadDeadline(deadline); err != nil {
+				return nil, c.fail(err)
+			}
+			_, err := c.r.Peek(1)
+			if resetErr := c.netConn.SetReadDeadline(time.Time{}); resetErr != nil {
+				return nil, c.fail(resetErr)
+			}
+			if isTimeout(err) {
+				return nil, nil
+			}
+			if err != nil {
+				return nil, c.fail(err)
+			}
+		}
+		msg, err := c.read()
+		if err != nil {
 			return nil, err
 		}
-		defer func() { _ = c.netConn.SetReadDeadline(time.Time{}) }()
-	}
-	msg, err := c.read()
-	if err != nil {
-		var netErr net.Error
-		if errors.As(err, &netErr) && netErr.Timeout() {
-			return nil, nil
+		switch msg.typ {
+		case bNotification:
+			note, derr := decodeNotification(msg)
+			if derr != nil {
+				return nil, c.fail(derr)
+			}
+			return &note, nil
+		case bNotice:
+			// Not a notification: keep waiting.
+		case bError:
+			// Nothing was asked of the server, so this is it ending the session.
+			return nil, c.fail(readError(msg))
+		default:
+			return nil, c.fail(fmt.Errorf("nusadb: unexpected message %q while polling for notifications", msg.typ))
 		}
-		c.badConn = true
-		return nil, err
-	}
-	switch msg.typ {
-	case bNotification:
-		note, derr := decodeNotification(msg)
-		if derr != nil {
-			return nil, derr
-		}
-		return &note, nil
-	case bError:
-		return nil, readError(msg)
-	default:
-		return nil, fmt.Errorf("nusadb: unexpected message %q while polling for notifications", msg.typ)
 	}
 }
 
@@ -701,6 +654,11 @@ func (c *conn) awaitCopyStart(expected byte) error {
 		switch msg.typ {
 		case expected:
 			return nil
+		case bCopyIn:
+			// A COPY ... FROM STDIN given to CopyTo: refuse it, or both sides wait for data.
+			if err := c.send(encCopyFail("the statement was not run through CopyIn")); err != nil {
+				return err
+			}
 		case bError:
 			serverErr = readError(msg)
 		case bReady:
@@ -761,248 +719,6 @@ func copyCount(tag string) int64 {
 	return 0
 }
 
-func (c *conn) freshName(prefix string) string {
-	id := atomic.AddUint64(&c.nextName, 1)
-	return fmt.Sprintf("nusa_%s_%d", prefix, id)
-}
-
-func (c *conn) simpleQuery(query string) (*resultSet, error) {
-	if err := c.send(encQuery(query)); err != nil {
-		return nil, err
-	}
-	return c.readUntilReady()
-}
-
-func (c *conn) extendedQuery(query string, args []driver.Value) (*resultSet, error) {
-	values, present := encodeArgs(args)
-	if err := c.sendAll(
-		encParse("", query),
-		encBind("", "", values, present),
-		encDescribePortal(""),
-		encExecute("", 0),
-		encSync(),
-	); err != nil {
-		return nil, err
-	}
-	return c.readUntilReady()
-}
-
-func (c *conn) sendAll(frames ...[]byte) error {
-	for _, f := range frames {
-		if err := c.send(f); err != nil {
-			return err
-		}
-	}
-	return nil
-}
-
-// --- database/sql/driver.Conn ---
-
-func (c *conn) Prepare(query string) (driver.Stmt, error) {
-	return c.PrepareContext(context.Background(), query)
-}
-
-func (c *conn) PrepareContext(_ context.Context, query string) (driver.Stmt, error) {
-	name := c.freshName("stmt")
-	if err := c.sendAll(encParse(name, query), encSync()); err != nil {
-		return nil, err
-	}
-	if _, err := c.readUntilReady(); err != nil { // surfaces a parse error
-		return nil, err
-	}
-	return &stmt{conn: c, name: name}, nil
-}
-
-func (c *conn) Close() error {
-	_ = c.send(encTerminate())
-	return c.netConn.Close()
-}
-
-// Begin starts a transaction (sends BEGIN); the returned Tx commits/rolls it back.
-func (c *conn) Begin() (driver.Tx, error) {
-	if _, err := c.simpleQuery("BEGIN"); err != nil {
-		return nil, err
-	}
-	return &nusaTx{conn: c}, nil
-}
-
-func (c *conn) BeginTx(_ context.Context, _ driver.TxOptions) (driver.Tx, error) {
-	// Isolation level / read-only options are not yet honoured; the server uses its default.
-	return c.Begin()
-}
-
-// nusaTx is a database/sql transaction over one connection.
-type nusaTx struct {
-	conn *conn
-}
-
-func (t *nusaTx) Commit() error {
-	_, err := t.conn.simpleQuery("COMMIT")
-	return err
-}
-
-func (t *nusaTx) Rollback() error {
-	_, err := t.conn.simpleQuery("ROLLBACK")
-	return err
-}
-
-// Ping verifies the connection with a trivial query.
-func (c *conn) Ping(_ context.Context) error {
-	_, err := c.simpleQuery("SELECT 1")
-	return err
-}
-
-// IsValid lets database/sql discard a connection that hit a transport error.
-func (c *conn) IsValid() bool { return !c.badConn }
-
-func (c *conn) QueryContext(ctx context.Context, query string, args []driver.NamedValue) (driver.Rows, error) {
-	stop := c.watchCancel(ctx)
-	defer stop()
-	rs, err := c.runQuery(query, namedToValues(args))
-	if err != nil {
-		return nil, err
-	}
-	return &rows{rs: rs}, nil
-}
-
-func (c *conn) ExecContext(ctx context.Context, query string, args []driver.NamedValue) (driver.Result, error) {
-	stop := c.watchCancel(ctx)
-	defer stop()
-	rs, err := c.runQuery(query, namedToValues(args))
-	if err != nil {
-		return nil, err
-	}
-	return result{affected: parseAffected(rs.tag)}, nil
-}
-
-// watchCancel arranges for the server-side statement to be cancelled if ctx is
-// cancelled before the query returns (docs/wire-protocol.md §13). The returned
-// function stops the watcher and must be deferred.
-func (c *conn) watchCancel(ctx context.Context) func() {
-	if ctx.Done() == nil || !c.hasKey {
-		return func() {}
-	}
-	done := make(chan struct{})
-	go func() {
-		select {
-		case <-ctx.Done():
-			c.sendCancel()
-		case <-done:
-		}
-	}()
-	return func() { close(done) }
-}
-
-// sendCancel opens a fresh connection and sends a CancelRequest for this
-// connection's in-flight statement. Best effort: errors are ignored.
-func (c *conn) sendCancel() {
-	addr := net.JoinHostPort(c.cfg.Host, strconv.Itoa(c.cfg.Port))
-	side, err := net.DialTimeout("tcp", addr, 5*time.Second)
-	if err != nil {
-		return
-	}
-	defer side.Close()
-	_, _ = side.Write(encCancel(c.pid, c.secret))
-}
-
-func (c *conn) runQuery(query string, args []driver.Value) (*resultSet, error) {
-	if len(args) == 0 {
-		return c.simpleQuery(query)
-	}
-	return c.extendedQuery(query, args)
-}
-
-// --- database/sql/driver.Stmt ---
-
-type stmt struct {
-	conn *conn
-	name string
-}
-
-func (s *stmt) Close() error  { return nil } // freed when the connection closes
-func (s *stmt) NumInput() int { return -1 }  // variable; database/sql skips arg-count checks
-
-func (s *stmt) Exec(args []driver.Value) (driver.Result, error) {
-	rs, err := s.run(args)
-	if err != nil {
-		return nil, err
-	}
-	return result{affected: parseAffected(rs.tag)}, nil
-}
-
-func (s *stmt) Query(args []driver.Value) (driver.Rows, error) {
-	rs, err := s.run(args)
-	if err != nil {
-		return nil, err
-	}
-	return &rows{rs: rs}, nil
-}
-
-func (s *stmt) ExecContext(ctx context.Context, args []driver.NamedValue) (driver.Result, error) {
-	stop := s.conn.watchCancel(ctx)
-	defer stop()
-	return s.Exec(namedToValues(args))
-}
-
-func (s *stmt) QueryContext(ctx context.Context, args []driver.NamedValue) (driver.Rows, error) {
-	stop := s.conn.watchCancel(ctx)
-	defer stop()
-	return s.Query(namedToValues(args))
-}
-
-func (s *stmt) run(args []driver.Value) (*resultSet, error) {
-	values, present := encodeArgs(args)
-	portal := s.conn.freshName("portal")
-	if err := s.conn.sendAll(
-		encBind(portal, s.name, values, present),
-		encDescribePortal(portal),
-		encExecute(portal, 0),
-		encSync(),
-	); err != nil {
-		return nil, err
-	}
-	return s.conn.readUntilReady()
-}
-
-// --- database/sql/driver.Rows ---
-
-type rows struct {
-	rs  *resultSet
-	pos int
-}
-
-func (r *rows) Columns() []string { return r.rs.columns }
-func (r *rows) Close() error      { return nil }
-
-// ColumnTypeDatabaseTypeName implements driver.RowsColumnTypeDatabaseTypeName: the NusaDB type name
-// of column index (protocol 1.1, R42-B.03), or "" if the server did not report it.
-func (r *rows) ColumnTypeDatabaseTypeName(index int) string {
-	if index >= 0 && index < len(r.rs.columnTypes) {
-		return r.rs.columnTypes[index]
-	}
-	return ""
-}
-
-func (r *rows) Next(dest []driver.Value) error {
-	if r.pos >= len(r.rs.rows) {
-		return io.EOF
-	}
-	row := r.rs.rows[r.pos]
-	r.pos++
-	for i := range dest {
-		if i >= len(row) || row[i] == nil {
-			dest[i] = nil
-			continue
-		}
-		typeName := ""
-		if i < len(r.rs.columnTypes) {
-			typeName = r.rs.columnTypes[i]
-		}
-		dest[i] = decodeCell(row[i], typeName)
-	}
-	return nil
-}
-
 // timeLayouts are tried in order for DATE / TIMESTAMP columns; the `.999999999` makes the fractional
 // seconds optional, and `-07` / `-07:00` cover the server's bare and colon-separated offsets.
 var timeLayouts = []string{
@@ -1052,8 +768,8 @@ type result struct {
 	affected int64
 }
 
-// LastInsertId reports 0: the server has no auto-generated keys (use an explicit primary key or a
-// sequence). Returning 0 (rather than an error) lets ORMs that probe it keep an explicit key.
+// LastInsertId reports 0: the server tells a generated key only through RETURNING. Returning 0
+// (rather than an error) lets ORMs that probe it keep an explicit key.
 func (r result) LastInsertId() (int64, error) {
 	return 0, nil
 }
@@ -1073,49 +789,6 @@ func readError(msg message) error {
 		return err
 	}
 	return &Error{Code: code, Message: message}
-}
-
-func namedToValues(named []driver.NamedValue) []driver.Value {
-	values := make([]driver.Value, len(named))
-	for i, n := range named {
-		values[i] = n.Value
-	}
-	return values
-}
-
-// encodeArgs renders driver values as wire text fields (present[i] == false is NULL).
-func encodeArgs(args []driver.Value) (values [][]byte, present []bool) {
-	values = make([][]byte, len(args))
-	present = make([]bool, len(args))
-	for i, a := range args {
-		if a == nil {
-			present[i] = false
-			continue
-		}
-		present[i] = true
-		switch v := a.(type) {
-		case []byte:
-			// Bind raw bytes as the BYTEA text form \x<hex>, which the server coerces into BYTEA.
-			values[i] = byteaHexLiteral(v)
-		case string:
-			values[i] = []byte(v)
-		case bool:
-			if v {
-				values[i] = []byte("true")
-			} else {
-				values[i] = []byte("false")
-			}
-		case int64:
-			values[i] = []byte(strconv.FormatInt(v, 10))
-		case float64:
-			values[i] = []byte(strconv.FormatFloat(v, 'g', -1, 64))
-		case time.Time:
-			values[i] = []byte(v.Format("2006-01-02 15:04:05.999999"))
-		default:
-			values[i] = []byte(fmt.Sprintf("%v", v))
-		}
-	}
-	return values, present
 }
 
 // byteaHexLiteral renders bytes as the BYTEA text form \x<hex>.
