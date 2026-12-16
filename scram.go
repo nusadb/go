@@ -10,6 +10,7 @@ import (
 	"crypto/sha256"
 	"crypto/subtle"
 	"encoding/base64"
+	"errors"
 	"fmt"
 	"strconv"
 	"strings"
@@ -26,23 +27,31 @@ func hmacSHA256(key, msg []byte) []byte {
 	return mac.Sum(nil)
 }
 
-// scramClientFirst returns (clientFirstBare, fullClientFirst) with a fresh nonce.
-func scramClientFirst(user string) (string, string, error) {
+// scramName escapes a user name for a SCRAM message, where "," and "=" have a meaning of their own.
+var scramName = strings.NewReplacer("=", "=3D", ",", "=2C")
+
+// scramClientFirst returns a fresh nonce, the client-first-message-bare and the full message.
+func scramClientFirst(user string) (nonce, bare, full string, err error) {
 	raw := make([]byte, 18)
 	if _, err := rand.Read(raw); err != nil {
-		return "", "", err
+		return "", "", "", err
 	}
-	nonce := base64.StdEncoding.EncodeToString(raw)
-	bare := fmt.Sprintf("n=%s,r=%s", user, nonce)
-	return bare, gs2Header + bare, nil
+	nonce = base64.StdEncoding.EncodeToString(raw)
+	bare = fmt.Sprintf("n=%s,r=%s", scramName.Replace(user), nonce)
+	return nonce, bare, gs2Header + bare, nil
 }
 
 // scramClientFinal builds the client-final message and the expected server
 // signature (base64) for mutual-auth verification.
-func scramClientFinal(password, clientFirstBare, serverFirst string) (final []byte, expectedSig string, err error) {
+func scramClientFinal(password, nonce, clientFirstBare, serverFirst string) (final []byte, expectedSig string, err error) {
 	combinedNonce, salt, iterations, err := parseServerFirst(serverFirst)
 	if err != nil {
 		return nil, "", err
+	}
+
+	// The server must extend our nonce: one that does not is answering some other exchange.
+	if len(combinedNonce) <= len(nonce) || !strings.HasPrefix(combinedNonce, nonce) {
+		return nil, "", errors.New("nusadb: the server did not extend the client nonce")
 	}
 
 	salted, err := pbkdf2.Key(sha256.New, password, salt, iterations, 32)
