@@ -44,9 +44,56 @@ jobs:
         working-directory: ${{ matrix.module }}
         run: go vet ./...
 
-      # The test suites boot a real `nusadb-server` binary, which is not present in this
-      # repository, so they are compiled but not run. `-run XXX` matches no test, which
-      # still forces the test files themselves to typecheck.
+      # `-run XXX` matches no test, which still forces the test files themselves to typecheck.
+      # They run in the `test` job below.
       - name: Compile tests
         working-directory: ${{ matrix.module }}
         run: go test -run XXX ./...
+
+  # Both suites against the server from the published image, with the oldest supported and the
+  # newest Go and GORM.
+  test:
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - go: '1.24'
+            gorm: ''  # the version gorm/go.mod requires
+          - go: 'stable'
+            gorm: 'latest'
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-go@v5
+        with:
+          go-version: ${{ matrix.go }}
+          cache: false
+
+      - name: Take the server out of its image
+        run: |
+          docker pull -q nusadb/nusadb:latest
+          id=$(docker create nusadb/nusadb:latest)
+          docker cp "$id:/usr/local/bin/nusadb-server" "$RUNNER_TEMP/nusadb-server"
+          docker rm "$id"
+          "$RUNNER_TEMP/nusadb-server" --version
+
+      - name: Test the driver
+        env:
+          NUSADB_SERVER_BIN: ${{ runner.temp }}/nusadb-server
+        run: go test -race -count=1 -v ./...
+
+      - name: Use another GORM
+        if: matrix.gorm != ''
+        working-directory: gorm
+        env:
+          GORM: ${{ matrix.gorm }}
+        run: go get "gorm.io/gorm@$GORM"
+
+      - name: Test the GORM dialector
+        working-directory: gorm
+        env:
+          NUSADB_SERVER_BIN: ${{ runner.temp }}/nusadb-server
+        run: |
+          go list -m gorm.io/gorm
+          go test -race -count=1 -v ./...
