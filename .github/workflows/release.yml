@@ -50,7 +50,8 @@ jobs:
       - name: Verify go.mod module path matches the tag
         working-directory: ${{ steps.mod.outputs.dir }}
         run: |
-          declared=$(go list -m)
+          # Within the workspace, go list -m names every module of go.work.
+          declared=$(GOWORK=off go list -m)
           expected="${{ steps.mod.outputs.module }}"
           if [ "$declared" != "$expected" ]; then
             echo "::error::tag ${GITHUB_REF_NAME} implies module $expected, but go.mod declares $declared"
