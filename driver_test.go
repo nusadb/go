@@ -372,7 +372,7 @@ func TestCopyInAndOut(t *testing.T) {
 	}
 }
 
-// TestColumnTypes verifies the protocol 1.1 typed metadata (R42-B.03): the driver exposes each
+// TestColumnTypes verifies the protocol 1.1 typed metadata: the driver exposes each
 // column's NusaDB type name via database/sql's ColumnType.DatabaseTypeName.
 func TestColumnTypes(t *testing.T) {
 	ts := startServer(t)

@@ -701,7 +701,7 @@ func (r *rows) column(index int) column {
 }
 
 // ColumnTypeDatabaseTypeName implements driver.RowsColumnTypeDatabaseTypeName: the NusaDB type name
-// of column index (protocol 1.1, R42-B.03), or "" if the server did not report it.
+// of column index (protocol 1.1), or "" if the server did not report it.
 func (r *rows) ColumnTypeDatabaseTypeName(index int) string { return r.column(index).typ }
 
 // ColumnTypeNullable implements driver.RowsColumnTypeNullable. ok is false for an expression, and
